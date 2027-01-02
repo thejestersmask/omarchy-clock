@@ -294,6 +294,239 @@ function stepMonth(year, month, delta) {
   return { year: target.getUTCFullYear(), month: target.getUTCMonth() }
 }
 
+// ---- Dual-timezone helpers (current location on top, system timezone on bottom)
+
+var TIMEZONE_ID_RE = /^[A-Za-z0-9_+\-\/]+$/
+
+function isValidTimezone(value) {
+  var text = String(value === undefined || value === null ? "" : value).trim()
+  if (text === "" || text.length > 64) return false
+  if (text.charAt(0) === "/" || text.charAt(text.length - 1) === "/") return false
+  if (text.indexOf("..") !== -1 || text.indexOf("//") !== -1) return false
+  return TIMEZONE_ID_RE.test(text)
+}
+
+function sanitizePlainText(value, maxLength) {
+  var limit = typeof maxLength === "number" && maxLength > 0 ? maxLength : 80
+  var cleaned = String(value === undefined || value === null ? "" : value)
+    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(/</g, "\u2039")
+    .replace(/>/g, "\u203a")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (cleaned.length > limit) {
+    return cleaned.slice(0, Math.max(1, limit - 1)).trim() + "\u2026"
+  }
+  return cleaned
+}
+
+// Parses either `tzupdate -p` plain IANA output ("America/Santiago") or
+// https://geo.omarchy.org/ JSON, bounding size and validating fields.
+function parseGeoResponse(raw) {
+  var empty = { name: "", timezone: "" }
+  var text = String(raw === undefined || raw === null ? "" : raw).slice(0, 16384).trim()
+  if (text === "") return empty
+  var firstLine = text.split("\n")[0].trim()
+  if (firstLine.charAt(0) !== "{" && isValidTimezone(firstLine)) {
+    return { name: "", timezone: firstLine }
+  }
+  try {
+    var data = JSON.parse(text)
+    if (!data || typeof data !== "object") return empty
+    var tz = isValidTimezone(data.timezone) ? String(data.timezone).trim() : ""
+    return {
+      name: sanitizePlainText(data.name || "", 80),
+      timezone: tz
+    }
+  } catch (e) {
+    return empty
+  }
+}
+
+// "-0500" -> -300, "+0530" -> 330, or null.
+function parseOffsetMinutes(text) {
+  var m = /^([+-])(\d{2})(\d{2})$/.exec(String(text || "").trim())
+  if (!m) return null
+  var hours = parseInt(m[2], 10)
+  var mins = parseInt(m[3], 10)
+  if (hours > 14 || mins >= 60) return null
+  var total = hours * 60 + mins
+  return m[1] === "-" ? -total : total
+}
+
+// Builds a safe argv array that reads the live system timezone (even if changed
+// via timedatectl while omarchy-shell is running) and queries `date` offsets
+// for both the system zone and an optional location zone passed as $1.
+function tzProbeCommand(locationZone) {
+  var validLoc = isValidTimezone(locationZone) ? String(locationZone).trim() : ""
+  var script =
+    'sys=$(timedatectl show -p Timezone --value 2>/dev/null || true); '
+    + 'if [ -z "$sys" ] && [ -L /etc/localtime ]; then '
+    + 'sys=$(readlink -f /etc/localtime | sed "s|.*/zoneinfo/||"); fi; '
+    + 'printf "SYSTEM|%s\\n" "$sys"; '
+    + 'if [ -n "$sys" ] && [ -f "/usr/share/zoneinfo/$sys" ]; then TZ=":$sys" date "+$sys|%Z|%z"; fi; '
+    + 'if [ -n "$1" ] && [ "$1" != "$sys" ] && [ -f "/usr/share/zoneinfo/$1" ]; then TZ=":$1" date "+$1|%Z|%z"; fi'
+  return ["bash", "-c", script, "bash", validLoc]
+}
+
+function parseTzProbe(raw) {
+  var systemZone = ""
+  var zones = {}
+  var lines = String(raw === undefined || raw === null ? "" : raw).split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim()
+    if (line === "") continue
+    var parts = line.split("|")
+    if (parts[0] === "SYSTEM" && parts.length >= 2) {
+      if (isValidTimezone(parts[1])) systemZone = parts[1].trim()
+      continue
+    }
+    if (parts.length < 3) continue
+    var id = parts[0].trim()
+    if (!isValidTimezone(id)) continue
+    var offset = parseOffsetMinutes(parts[2])
+    if (offset === null) continue
+    zones[id] = {
+      id: id,
+      abbr: sanitizePlainText(parts[1], 16),
+      offsetMinutes: offset
+    }
+  }
+  return { systemZone: systemZone, zones: zones }
+}
+
+function clockShowsTime(format) {
+  var text = String(format === undefined || format === null ? "" : format)
+  return /[Hhm]/.test(text.replace(/'[^']*'?/g, ""))
+}
+
+// Splits a Qt clock format into separate date and time formats when date and
+// time do not interleave, so two timezones sharing the same calendar day can
+// show the date once beside the two stacked times.
+function splitClockFormat(format) {
+  var text = String(format === undefined || format === null ? "" : format).trim()
+  if (text === "") return { dateFormat: "", timeFormat: "", splittable: false }
+
+  var inQuote = false
+  var firstDate = -1
+  var lastDate = -1
+  var firstTime = -1
+  var lastTime = -1
+
+  for (var i = 0; i < text.length; i++) {
+    var ch = text.charAt(i)
+    if (ch === "'") {
+      inQuote = !inQuote
+      continue
+    }
+    if (inQuote) continue
+
+    var isDateChar = ch === "y" || ch === "M" || ch === "d" || ch === "w"
+    var isTimeChar = ch === "H" || ch === "h" || ch === "m" || ch === "s" || ch === "z"
+    var isMeridiem = ch === "A" || ch === "a" || ch === "P" || ch === "p"
+
+    if (isDateChar) {
+      if (firstDate === -1) firstDate = i
+      lastDate = i
+    } else if (isTimeChar || isMeridiem) {
+      if (firstTime === -1) firstTime = i
+      lastTime = i
+    }
+  }
+
+  if (firstTime === -1) {
+    return { dateFormat: text, timeFormat: "", splittable: true }
+  }
+  if (firstDate === -1) {
+    return { dateFormat: "", timeFormat: text, splittable: true }
+  }
+
+  function cleanEdge(part) {
+    return String(part || "").replace(/^[\s,·|\/-]+|[\s,·|\/-]+$/g, "")
+  }
+
+  // Date tokens strictly before time tokens (covers all standard formats:
+  // "dddd HH:mm", "ddd d MMM h:mm AP", "yyyy-MM-dd HH:mm", etc.).
+  if (lastDate < firstTime) {
+    return {
+      dateFormat: cleanEdge(text.slice(0, firstTime)),
+      timeFormat: cleanEdge(text.slice(firstTime)),
+      splittable: true
+    }
+  }
+
+  // Time tokens strictly before date tokens (e.g. "HH:mm ddd d MMM").
+  if (lastTime < firstDate) {
+    return {
+      dateFormat: cleanEdge(text.slice(firstDate)),
+      timeFormat: cleanEdge(text.slice(0, firstDate)),
+      splittable: true
+    }
+  }
+
+  return { dateFormat: "", timeFormat: "", splittable: false }
+}
+
+function sameCalendarDay(partsA, partsB) {
+  return !!partsA && !!partsB
+    && partsA.year === partsB.year
+    && partsA.month === partsB.month
+    && partsA.day === partsB.day
+}
+
+function zoneWallParts(nowMs, offsetMinutes) {
+  if (offsetMinutes === undefined || offsetMinutes === null || !isFinite(Number(offsetMinutes))) {
+    var local = new Date(Number(nowMs))
+    return {
+      year: local.getFullYear(),
+      month: local.getMonth(),
+      day: local.getDate(),
+      weekday: local.getDay(),
+      hour: local.getHours(),
+      minute: local.getMinutes(),
+      second: local.getSeconds()
+    }
+  }
+  var shifted = new Date(Number(nowMs) + Number(offsetMinutes) * 60000)
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth(),
+    day: shifted.getUTCDate(),
+    weekday: shifted.getUTCDay(),
+    hour: shifted.getUTCHours(),
+    minute: shifted.getUTCMinutes(),
+    second: shifted.getUTCSeconds()
+  }
+}
+
+function formatLineWithAbbr(formattedText, abbr, includeAbbr, format) {
+  var base = String(formattedText || "")
+  if (!includeAbbr || !clockShowsTime(format)) return base
+  var cleanAbbr = sanitizePlainText(abbr || "", 16)
+  return cleanAbbr !== "" ? (base + " " + cleanAbbr) : base
+}
+
+function stackedClockTooltip(locationLabel, locationName, locationZone, locationTime, systemLabel, systemZone, systemTime, toggleHint) {
+  var lines = []
+  var locMetaParts = []
+  var cleanLocName = sanitizePlainText(locationName || "", 80)
+  var cleanLocZone = isValidTimezone(locationZone) ? String(locationZone).trim() : ""
+  if (cleanLocName !== "") locMetaParts.push(cleanLocName)
+  if (cleanLocZone !== "") locMetaParts.push(cleanLocZone)
+  var locPrefix = sanitizePlainText(locationLabel || "Location", 40)
+    + (locMetaParts.length > 0 ? " (" + locMetaParts.join(" · ") + ")" : "")
+  lines.push(locPrefix + ": " + sanitizePlainText(locationTime || "", 80))
+
+  var cleanSysZone = isValidTimezone(systemZone) ? String(systemZone).trim() : ""
+  var sysPrefix = sanitizePlainText(systemLabel || "System", 40)
+    + (cleanSysZone !== "" ? " (" + cleanSysZone + ")" : "")
+  lines.push(sysPrefix + ": " + sanitizePlainText(systemTime || "", 80))
+
+  var hint = sanitizePlainText(toggleHint || "", 120)
+  if (hint !== "") lines.push(hint)
+  return lines.join("\n")
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     msUntilNextTick: msUntilNextTick,
@@ -320,6 +553,18 @@ if (typeof module !== "undefined") {
     clockNeedsSeconds: clockNeedsSeconds,
     clockFormatRing: clockFormatRing,
     nextClockFormat: nextClockFormat,
-    isoWeekLiteral: isoWeekLiteral
+    isoWeekLiteral: isoWeekLiteral,
+    isValidTimezone: isValidTimezone,
+    sanitizePlainText: sanitizePlainText,
+    parseGeoResponse: parseGeoResponse,
+    parseOffsetMinutes: parseOffsetMinutes,
+    tzProbeCommand: tzProbeCommand,
+    parseTzProbe: parseTzProbe,
+    clockShowsTime: clockShowsTime,
+    splitClockFormat: splitClockFormat,
+    sameCalendarDay: sameCalendarDay,
+    zoneWallParts: zoneWallParts,
+    formatLineWithAbbr: formatLineWithAbbr,
+    stackedClockTooltip: stackedClockTooltip
   }
 }

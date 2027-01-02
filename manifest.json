@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "omarchy.clock",
-  "name": "Clock",
+  "id": "thejestersmask.clock",
+  "name": "Dual Clock",
   "version": "1.0.0",
-  "author": "Omarchy",
-  "description": "Date/time label with a calendar popup",
+  "author": "thejestersmask",
+  "license": "MIT",
+  "description": "Dual-timezone stacked bar clock (current location over system timezone) with calendar popup and timezone settings",
   "kinds": [
     "bar-widget"
   ],
@@ -12,9 +13,12 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Clock",
-    "description": "Date/time label with a calendar popup",
+    "displayName": "Dual Clock",
+    "description": "Dual-timezone stacked bar clock (current location over system timezone) with calendar popup and timezone settings",
     "category": "Time",
     "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.clock"
   }
 }

@@ -22,6 +22,31 @@ Panel {
 
   property var anchorItem: null
 
+  Commons.Translations {
+    id: pluginStrings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  property var systemOffsetMinutes: null
+  property bool settingsHasCursor: false
+  property point lastFooterPointer: Qt.point(-1, -1)
+
+  function systemWallToday(date) {
+    var parts = Model.zoneWallParts(date.getTime(), root.systemOffsetMinutes)
+    return new Date(parts.year, parts.month, parts.day, 12, 0, 0)
+  }
+
+  function setSettingsCursor(position) {
+    if (position && position.x === lastFooterPointer.x && position.y === lastFooterPointer.y) return
+    if (position) lastFooterPointer = position
+    settingsHasCursor = true
+  }
+
+  function openTimezoneSettings() {
+    root.close()
+    if (root.bar) root.bar.run("omarchy-menu-timezone")
+  }
+
   // The bar tracks the widget mounted in its slot — BarWidget.qml — not this
   // nested panel. Everything the bar identifies a panel by has to be that
   // widget: the popout coordinator (and with it the open-panel dot under the
@@ -95,6 +120,10 @@ Panel {
   readonly property int gutterWidth: Style.space(14)
 
   function open() {
+    root.settingsHasCursor = false
+    root.lastFooterPointer = Qt.point(-1, -1)
+    if (root.hostWidget && typeof root.hostWidget.probeTimezones === "function")
+      root.hostWidget.probeTimezones()
     refresh()
     root.controller.show()
   }
@@ -102,6 +131,8 @@ Panel {
   function close() {
     // Dismissing the panel mid-edit would otherwise leave the inputs up,
     // waiting behind a closed popup for the next time it opens.
+    root.settingsHasCursor = false
+    root.lastFooterPointer = Qt.point(-1, -1)
     if (root.editingLife) root.cancelEditingLife()
     root.controller.hide()
   }
@@ -118,8 +149,16 @@ Panel {
   }
 
   function refresh() {
-    root.today = new Date()
+    root.today = root.systemWallToday(new Date())
     root.goToToday()
+  }
+
+  onSystemOffsetMinutesChanged: {
+    var nextToday = root.systemWallToday(new Date())
+    if (Model.keyForDate(nextToday) === String(root.todayKey)) return
+    var followToday = root.viewingCurrentMonth
+    root.today = nextToday
+    if (followToday) root.goToToday()
   }
 
   // The same catch-up for the calendar's own clock, which is how today moves
@@ -234,9 +273,10 @@ Panel {
   WallClock {
     id: clock
     onDateChanged: {
-      if (Model.keyForDate(clock.date) === String(root.todayKey)) return
+      var nextToday = root.systemWallToday(clock.date)
+      if (Model.keyForDate(nextToday) === String(root.todayKey)) return
       var followToday = root.viewingCurrentMonth
-      root.today = clock.date
+      root.today = nextToday
       if (followToday) root.goToToday()
     }
   }
@@ -262,10 +302,14 @@ Panel {
       anchors.fill: parent
       blocked: root.editingLife
       onMoveRequested: function(dx, dy) {
+        root.settingsHasCursor = false
         if (dx !== 0) root.moveMonth(dx)
         if (dy !== 0) root.moveYear(dy)
       }
-      onActivateRequested: root.goToToday()
+      onActivateRequested: {
+        if (root.settingsHasCursor) root.openTimezoneSettings()
+        else root.goToToday()
+      }
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
@@ -275,6 +319,7 @@ Panel {
         else if (t === "}") root.moveYear(1)
         else if (t === "t" || t === "T") root.goToToday()
         else if (t === "w" || t === "W") root.toggleWeekStart()
+        else if (t === "z" || t === "Z") root.openTimezoneSettings()
       }
 
       Flickable {
@@ -771,6 +816,77 @@ Panel {
                 foreground: root.contentForeground
                 fontFamily: root.contentFontFamily
                 onClicked: root.moveMonth(1)
+              }
+            }
+          }
+
+          // ---------- Pinned macOS-style footer button ----------
+          PanelSeparator {
+            id: footerSeparator
+            foreground: root.contentForeground
+          }
+
+          CursorSurface {
+            id: settingsFooter
+            width: parent.width
+            implicitHeight: footerContent.implicitHeight + Style.spacing.rowPaddingX
+            hasCursor: root.settingsHasCursor
+            foreground: root.contentForeground
+            fill: Style.hoverFillFor(root.contentForeground, Commons.Color.accent)
+            currentFill: Style.selectedFillFor(root.contentForeground, Commons.Color.accent)
+
+            MouseArea {
+              id: footerMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onPositionChanged: function(mouse) {
+                root.setSettingsCursor(mapToGlobal(mouse.x, mouse.y))
+              }
+              onExited: root.settingsHasCursor = false
+              onClicked: root.openTimezoneSettings()
+            }
+
+            PanelToolTip {
+              visible: footerMouse.containsMouse
+              text: pluginStrings.t("settingsTooltip")
+              fontFamily: root.contentFontFamily
+            }
+
+            Item {
+              id: footerContent
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              implicitHeight: Math.max(footerLabel.implicitHeight, footerIcon.implicitHeight)
+
+              Text {
+                id: footerLabel
+                textFormat: Text.PlainText
+                text: pluginStrings.t("settingsButton")
+                color: root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+                anchors.left: parent.left
+                anchors.right: footerIcon.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                id: footerIcon
+                textFormat: Text.PlainText
+                text: "󰏌"
+                color: root.settingsHasCursor || footerMouse.containsMouse
+                  ? root.contentForeground
+                  : Qt.darker(root.contentForeground, 1.5)
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.body
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
               }
             }
           }
